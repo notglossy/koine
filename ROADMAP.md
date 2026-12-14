@@ -69,3 +69,7 @@ the code, or a deliberate omission. Ordered roughly by how much it unlocks.
   change when caching matters.
 - The app image is built from the full workspace install; `pnpm deploy` keeps the
   runtime copy small but build time is still the full monorepo.
+- On hosts with only one subdomain and no wildcard DNS, artifacts are served
+  from a path on the app's domain. The CSP `sandbox` header still forces an
+  opaque origin, but a distinct registrable domain is the stronger boundary and
+  is preferred when the deployment can provide one.
