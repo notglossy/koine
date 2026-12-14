@@ -17,10 +17,18 @@
  */
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 
 const PORT = Number(process.env.PORT ?? 8090);
-const TOKEN = process.env.SANDBOX_RUNNER_TOKEN ?? 'dev-runner-token-change-me';
+
+// No fallback: a known default token would let anyone who can reach this
+// port (it is not published, but defence in depth) drive the Docker socket.
+const RAW_TOKEN = process.env.SANDBOX_RUNNER_TOKEN;
+if (!RAW_TOKEN || RAW_TOKEN.length < 16) {
+  console.error('SANDBOX_RUNNER_TOKEN is required (at least 16 characters)');
+  process.exit(1);
+}
+const TOKEN: string = RAW_TOKEN;
 const RUNTIME = process.env.SANDBOX_RUNTIME ?? 'runsc';
 const IMAGE = process.env.SANDBOX_IMAGE ?? 'koine-sandbox:latest';
 
@@ -28,6 +36,22 @@ const WALL_CLOCK_MS = Number(process.env.SANDBOX_TIMEOUT_MS ?? 30_000);
 const MEMORY = process.env.SANDBOX_MEMORY ?? '512m';
 const CPUS = process.env.SANDBOX_CPUS ?? '1';
 const OUTPUT_CAP = 1_000_000; // 1 MiB per stream
+
+// Admission control: a single VPS has room for a handful of 512 MiB sandboxes.
+// Reject (do not queue) rather than letting one user starve the host.
+const MAX_CONCURRENT = Number(process.env.SANDBOX_MAX_CONCURRENT ?? 4);
+const MAX_PER_USER = Number(process.env.SANDBOX_MAX_PER_USER ?? 2);
+const MAX_CODE_BYTES = 64_000;
+
+let activeCount = 0;
+const activeByUser = new Map<string, number>();
+
+function timingSafeTokenOk(provided: string | string[] | undefined): boolean {
+  if (typeof provided !== 'string') return false;
+  const a = Buffer.from(provided);
+  const b = Buffer.from(TOKEN);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
 
 interface RunRequest {
   code: string;
@@ -128,20 +152,31 @@ const server = http.createServer((req, res) => {
     res.writeHead(404).end('not found');
     return;
   }
-  if (req.headers['x-runner-token'] !== TOKEN) {
+  if (!timingSafeTokenOk(req.headers['x-runner-token'])) {
     res.writeHead(401).end('unauthorized');
     return;
   }
 
-  let body = '';
+  const chunks: Buffer[] = [];
+  let received = 0;
+  let oversized = false;
   req.on('data', (chunk: Buffer) => {
-    body += chunk.toString('utf8');
-    if (body.length > 200_000) req.destroy();
+    received += chunk.length;
+    if (received > MAX_CODE_BYTES + 8_192) {
+      oversized = true;
+      req.destroy();
+      return;
+    }
+    chunks.push(chunk);
   });
   req.on('end', async () => {
+    if (oversized) {
+      if (!res.headersSent) res.writeHead(413).end('code too large');
+      return;
+    }
     let parsed: RunRequest;
     try {
-      parsed = JSON.parse(body) as RunRequest;
+      parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as RunRequest;
     } catch {
       res.writeHead(400).end('invalid json');
       return;
@@ -150,10 +185,31 @@ const server = http.createServer((req, res) => {
       res.writeHead(400).end('code is required');
       return;
     }
+    if (Buffer.byteLength(parsed.code, 'utf8') > MAX_CODE_BYTES) {
+      res.writeHead(413).end('code too large');
+      return;
+    }
 
-    const result = await runDocker(parsed.code);
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify(result));
+    const userId = typeof parsed.userId === 'string' && parsed.userId.length > 0 ? parsed.userId : 'unknown';
+    const userActive = activeByUser.get(userId) ?? 0;
+    if (activeCount >= MAX_CONCURRENT || userActive >= MAX_PER_USER) {
+      res.writeHead(429, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'sandbox capacity reached; try again shortly' }));
+      return;
+    }
+
+    activeCount += 1;
+    activeByUser.set(userId, userActive + 1);
+    try {
+      const result = await runDocker(parsed.code);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(result));
+    } finally {
+      activeCount -= 1;
+      const remaining = (activeByUser.get(userId) ?? 1) - 1;
+      if (remaining <= 0) activeByUser.delete(userId);
+      else activeByUser.set(userId, remaining);
+    }
   });
 });
 

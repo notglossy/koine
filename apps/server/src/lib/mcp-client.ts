@@ -16,6 +16,41 @@ import { anyDomainMatches, BlockedUrlError } from './ssrf.js';
 
 export const MCP_PROTOCOL_VERSION = '2026-07-28';
 
+/** Hard caps so a hostile or broken MCP server cannot exhaust memory. */
+const MAX_TOOLS = 200;
+const MAX_TOOL_RESULT_CHARS = 100_000;
+
+function truncate(text: string): string {
+  return text.length > MAX_TOOL_RESULT_CHARS
+    ? `${text.slice(0, MAX_TOOL_RESULT_CHARS)}\n…[truncated]`
+    : text;
+}
+
+/** Read a response body with a byte cap, cancelling the stream past it. */
+async function readCappedText(res: Response, capBytes: number): Promise<string> {
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let out = '';
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      out += decoder.decode(value, { stream: true });
+      if (total > capBytes) {
+        void reader.cancel().catch(() => {});
+        out += '\n…[response truncated]';
+        break;
+      }
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
+  }
+  return out;
+}
+
 export interface McpPolicy {
   mode: 'open' | 'allowlist';
   domains: string[];
@@ -74,16 +109,20 @@ function buildHeaders(authHeader?: string | null): Record<string, string> {
   return headers;
 }
 
-/** Read the first JSON-RPC message from an SSE response body. */
+/** Read the first JSON-RPC message from an SSE response body (byte-capped). */
 async function readFirstSseMessage(res: Response): Promise<JsonRpcResponse> {
   if (!res.body) throw new McpError('empty SSE response');
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let total = 0;
+  const cap = 5_000_000;
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
+      total += value.byteLength;
+      if (total > cap) throw new McpError('MCP server response exceeded size limit');
       buffer += decoder.decode(value, { stream: true });
       const blocks = buffer.split('\n\n');
       buffer = blocks.pop() ?? '';
@@ -122,8 +161,8 @@ async function rpc(url: string, body: unknown, opts: RpcOptions): Promise<JsonRp
     throw new McpError(`MCP server redirected (${res.status}); redirects are not followed`);
   }
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new McpError(`MCP server returned ${res.status}: ${text.slice(0, 200)}`);
+    const text = (await readCappedText(res, 8192)).slice(0, 200);
+    throw new McpError(`MCP server returned ${res.status}: ${text}`);
   }
 
   const contentType = res.headers.get('content-type') ?? '';
@@ -132,7 +171,12 @@ async function rpc(url: string, body: unknown, opts: RpcOptions): Promise<JsonRp
   }
   // 202 Accepted (notifications) and 204 No Content carry no body.
   if (res.status === 202 || res.status === 204) return { jsonrpc: '2.0' };
-  return (await res.json()) as JsonRpcResponse;
+  const text = await readCappedText(res, 5_000_000);
+  try {
+    return JSON.parse(text) as JsonRpcResponse;
+  } catch {
+    throw new McpError('MCP server returned invalid JSON');
+  }
 }
 
 async function initialize(url: string, opts: RpcOptions): Promise<void> {
@@ -172,7 +216,8 @@ export async function fetchTools(
   const tools = Array.isArray(result?.tools) ? result.tools : [];
   return tools
     .filter((t): t is { name: string; description?: string; inputSchema?: unknown } => typeof t.name === 'string')
-    .map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema }));
+    .slice(0, MAX_TOOLS)
+    .map((t) => ({ name: t.name, description: truncate(t.description ?? ''), inputSchema: t.inputSchema }));
 }
 
 export async function callTool(
@@ -204,6 +249,6 @@ export async function callTool(
     .filter((c) => c.type === 'text' && typeof c.text === 'string')
     .map((c) => c.text)
     .join('\n');
-  if (result?.isError) throw new McpError(text || 'tool returned an error');
-  return text || JSON.stringify(result ?? null);
+  if (result?.isError) throw new McpError(truncate(text) || 'tool returned an error');
+  return truncate(text) || JSON.stringify(result ?? null);
 }

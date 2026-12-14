@@ -20,7 +20,7 @@ const envSchema = z.object({
   ARTIFACT_DIR: z.string().default('/data/artifacts'),
 
   SANDBOX_RUNNER_URL: z.string().default('http://sandbox-runner:8090'),
-  SANDBOX_RUNNER_TOKEN: z.string().default('dev-runner-token-change-me'),
+  SANDBOX_RUNNER_TOKEN: z.string().min(16),
 
   REGISTRATION_OPEN: z.enum(['true', 'false']).default('true'),
 

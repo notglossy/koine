@@ -145,6 +145,15 @@ function classifyV6(ip: string, allowInternal: boolean): string | null {
   return null;
 }
 
+/**
+ * True when the address is in a non-public range (private, loopback, CGNAT,
+ * ULA, link-local, reserved, ...). Used to decide HTTPS enforcement: internal
+ * destinations may use http only when the admin opted in, public ones may not.
+ */
+export function isInternalAddress(ip: string): boolean {
+  return classifyIp(ip, false) !== null;
+}
+
 /** Returns a block reason, or null when the address may be contacted. */
 export function classifyIp(ip: string, allowInternal: boolean): string | null {
   if (net.isIPv4(ip)) return classifyV4(ip, allowInternal);

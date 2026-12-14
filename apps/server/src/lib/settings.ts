@@ -17,11 +17,24 @@ export async function getPolicy(): Promise<McpPolicy> {
 }
 
 /**
+ * Whether provider requests may target internal addresses. An explicit admin
+ * setting ('provider_allow_internal') wins; otherwise it follows the MCP
+ * policy's allowInternal so the demo provider (http://demo:4100/v1 on the
+ * compose network) keeps working without a separate toggle.
+ */
+async function providerAllowInternal(policy: McpPolicy): Promise<boolean> {
+  const explicit = await getSetting<boolean | null>('provider_allow_internal', null);
+  return explicit ?? policy.allowInternal;
+}
+
+/**
  * Provider resolution order (ADR 13): admin-configured row in the database,
  * then environment defaults, then the bundled demo provider so that a fresh
  * `docker compose up` can chat without any external key.
  */
 export async function resolveProvider(): Promise<ProviderConfig> {
+  const policy = await getPolicy();
+  const allowInternal = await providerAllowInternal(policy);
   const rows = await sql<
     Array<{ base_url: string; api_key_enc: string | null; model: string; dek_wrapped: string | null }>
   >`
@@ -38,7 +51,7 @@ export async function resolveProvider(): Promise<ProviderConfig> {
     if (row.api_key_enc && row.dek_wrapped) {
       apiKey = decryptForDek(unwrapUserDek(row.dek_wrapped), row.api_key_enc);
     }
-    return { baseUrl: row.base_url, apiKey, model: row.model };
+    return { baseUrl: row.base_url, apiKey, model: row.model, allowInternal };
   }
 
   if (env.PROVIDER_BASE_URL && env.PROVIDER_MODEL) {
@@ -46,8 +59,11 @@ export async function resolveProvider(): Promise<ProviderConfig> {
       baseUrl: env.PROVIDER_BASE_URL,
       apiKey: env.PROVIDER_API_KEY ?? null,
       model: env.PROVIDER_MODEL,
+      allowInternal,
     };
   }
 
-  return { baseUrl: DEMO_PROVIDER.baseUrl, apiKey: null, model: DEMO_PROVIDER.model };
+  // The bundled demo provider lives on the compose network (internal address);
+  // its callers must allow http to it. Controlled by the same policy above.
+  return { baseUrl: DEMO_PROVIDER.baseUrl, apiKey: null, model: DEMO_PROVIDER.model, allowInternal: true };
 }

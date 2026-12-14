@@ -5,8 +5,9 @@ import type { FastifyInstance } from 'fastify';
 import { policySchema, providerSchema } from '@koine/shared';
 import { sql, setSetting, type UserRow } from '../db.js';
 import { audit } from '../lib/audit.js';
-import { encryptForDek, unwrapUserDek } from '../lib/crypto.js';
-import { requireAdmin } from '../lib/http.js';
+import { decryptForDek, encryptForDek, unwrapUserDek } from '../lib/crypto.js';
+import { HttpError, requireAdmin } from '../lib/http.js';
+import { decideProviderKeyAction, type ExistingProviderKey } from '../lib/provider-key.js';
 import { getPolicy, resolveProvider } from '../lib/settings.js';
 
 export async function adminRoutes(app: FastifyInstance): Promise<void> {
@@ -71,16 +72,66 @@ export async function adminRoutes(app: FastifyInstance): Promise<void> {
     const admin: UserRow = await requireAdmin(req);
     const input = providerSchema.parse(req.body);
 
+    if (input.apiKey && input.clearApiKey) {
+      throw new HttpError(400, 'apiKey and clearApiKey cannot both be set');
+    }
+
+    // Existing key (if any) and whether it is still decryptable, so an update
+    // that omits apiKey preserves it instead of silently deleting it.
+    const existingRows = await sql<
+      Array<{ api_key_enc: string | null; created_by: string | null; dek_wrapped: string | null }>
+    >`
+      SELECT p.api_key_enc, p.created_by, u.dek_wrapped
+      FROM providers p
+      LEFT JOIN users u ON u.id = p.created_by
+      ORDER BY p.created_at DESC
+      LIMIT 1
+    `;
+    const existingRow = existingRows[0] ?? null;
+    let decryptable = false;
+    if (existingRow?.api_key_enc && existingRow.dek_wrapped) {
+      try {
+        decryptForDek(unwrapUserDek(existingRow.dek_wrapped), existingRow.api_key_enc);
+        decryptable = true;
+      } catch {
+        decryptable = false;
+      }
+    }
+    const existing: ExistingProviderKey | null = existingRow
+      ? {
+          apiKeyEnc: existingRow.api_key_enc,
+          createdBy: existingRow.created_by,
+          decryptable,
+        }
+      : null;
+
+    const action = decideProviderKeyAction(existing, input);
     const dek = unwrapUserDek(admin.dek_wrapped);
-    const keyEnc = input.apiKey ? encryptForDek(dek, input.apiKey) : null;
+    let keyEnc: string | null = null;
+    let createdBy: string | null = admin.id;
+
+    if (action.kind === 'set') {
+      keyEnc = encryptForDek(dek, input.apiKey!);
+    } else if (action.kind === 'clear' || action.kind === 'none') {
+      keyEnc = null;
+      createdBy = admin.id;
+    } else {
+      // preserve: keep the existing ciphertext and the user who owns its DEK
+      keyEnc = action.apiKeyEnc;
+      createdBy = action.createdBy;
+    }
 
     // Single-provider instance for v0 (ADR 13).
     await sql`DELETE FROM providers`;
     await sql`
       INSERT INTO providers(base_url, api_key_enc, model, created_by)
-      VALUES (${input.baseUrl}, ${keyEnc}, ${input.model}, ${admin.id})
+      VALUES (${input.baseUrl}, ${keyEnc}, ${input.model}, ${createdBy})
     `;
-    await audit(admin.id, 'provider.update', { baseUrl: input.baseUrl, model: input.model });
+    await audit(admin.id, 'provider.update', {
+      baseUrl: input.baseUrl,
+      model: input.model,
+      keyAction: action.kind,
+    });
     return { ok: true };
   });
 }

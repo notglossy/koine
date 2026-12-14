@@ -19,6 +19,32 @@ export class HttpError extends Error {
 export const SESSION_COOKIE = 'koine_session';
 export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
+// ─── Rate limiting ───────────────────────────────────────────────────────
+// Process-local fixed window. Koine is a single-process self-hosted app, so
+// this is adequate; a multi-instance deployment needs a shared store.
+
+const RATE_BUCKETS = new Map<string, { count: number; resetAt: number }>();
+const RATE_WINDOW_MS = 60_000;
+const RATE_MAX_BUCKETS = 10_000;
+
+/** True when the caller has exceeded `limit` attempts in the current window. */
+export async function checkRateLimit(key: string, limit: number, windowMs = RATE_WINDOW_MS): Promise<boolean> {
+  const now = Date.now();
+  // Opportunistically drop expired buckets so the map cannot grow unbounded.
+  if (RATE_BUCKETS.size > RATE_MAX_BUCKETS) {
+    for (const [k, v] of RATE_BUCKETS) {
+      if (v.resetAt <= now) RATE_BUCKETS.delete(k);
+    }
+  }
+  const bucket = RATE_BUCKETS.get(key);
+  if (!bucket || bucket.resetAt <= now) {
+    RATE_BUCKETS.set(key, { count: 1, resetAt: now + windowMs });
+    return false;
+  }
+  bucket.count += 1;
+  return bucket.count > limit;
+}
+
 export async function requireUser(req: FastifyRequest): Promise<UserRow> {
   const sid = req.cookies[SESSION_COOKIE];
   if (!sid) throw new HttpError(401, 'authentication required', 'unauthenticated');

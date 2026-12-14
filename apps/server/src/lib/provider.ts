@@ -4,13 +4,20 @@
  * Any endpoint that speaks /chat/completions works: OpenRouter, OpenAI,
  * Ollama, llama.cpp, vLLM, all of them.
  *
- * Note: the provider is admin-configured (ADR 13), so this uses plain fetch.
- * When per-user providers land (ROADMAP), this must move to guardedFetch.
+ * Provider requests go through guardedFetch like user-supplied MCP URLs:
+ * admin-configured endpoints are still resolved, classified, DNS-pinned and
+ * never redirected. `allowInternal` follows the admin's provider setting
+ * (see settings.ts) so local models (Ollama on a LAN) work when opted in,
+ * while public endpoints always require HTTPS.
  */
+import { guardedFetch } from './guarded-fetch.js';
+
 export interface ProviderConfig {
   baseUrl: string;
   apiKey?: string | null;
   model: string;
+  /** Admin opt-in: permit internal/RFC1918 destinations (and http to them). */
+  allowInternal?: boolean;
 }
 
 export interface ToolDef {
@@ -55,18 +62,27 @@ export async function* streamCompletion(
   const headers: Record<string, string> = { 'content-type': 'application/json' };
   if (cfg.apiKey) headers.authorization = `Bearer ${cfg.apiKey}`;
 
-  const res = await fetch(url, {
-    method: 'POST',
-    headers,
-    signal,
-    body: JSON.stringify({
-      model: cfg.model,
-      messages,
-      stream: true,
-      ...(tools.length > 0 ? { tools, tool_choice: 'auto' } : {}),
-    }),
-  });
+  const res = await guardedFetch(
+    url,
+    {
+      method: 'POST',
+      headers,
+      signal,
+      body: JSON.stringify({
+        model: cfg.model,
+        messages,
+        stream: true,
+        ...(tools.length > 0 ? { tools, tool_choice: 'auto' } : {}),
+      }),
+    },
+    // Streaming completions legitimately run for minutes; the guard's timeout
+    // is an upper bound, and the caller's signal still cancels promptly.
+    { allowInternal: cfg.allowInternal ?? false, timeoutMs: 600_000 },
+  );
 
+  if (res.status >= 300 && res.status < 400) {
+    throw new Error(`provider returned a redirect (${res.status}); redirects are not followed`);
+  }
   if (!res.ok) {
     const text = await res.text().catch(() => '');
     throw new Error(`provider returned ${res.status}: ${text.slice(0, 300)}`);

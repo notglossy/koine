@@ -103,8 +103,10 @@ export const policySchema = z.object({
 export const providerSchema = z.object({
   baseUrl: z.string().url().max(2000),
   model: z.string().trim().min(1).max(200),
-  /** Omit to keep the stored key unchanged. */
+  /** Omit (or send empty) to keep the stored key unchanged. */
   apiKey: z.string().max(4000).optional(),
+  /** Explicitly delete the stored key. Cannot be combined with apiKey. */
+  clearApiKey: z.boolean().optional(),
 });
 
 // ─── Sandbox ─────────────────────────────────────────────────────────────

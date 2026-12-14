@@ -24,6 +24,9 @@ export async function runInSandbox(code: string, userId: string): Promise<Sandbo
     throw new HttpError(502, `sandbox runner unreachable: ${(err as Error).message}`);
   }
 
+  if (res.status === 429) {
+    throw new HttpError(429, 'sandbox capacity reached; try again shortly', 'sandbox_busy');
+  }
   if (!res.ok) {
     const text = await res.text().catch(() => '');
     throw new HttpError(502, `sandbox runner error ${res.status}: ${text.slice(0, 200)}`);

@@ -12,7 +12,7 @@ import type { FastifyInstance } from 'fastify';
 import { publishArtifactSchema, type ArtifactSummary } from '@koine/shared';
 import { sql, type ArtifactRow } from '../db.js';
 import { audit } from '../lib/audit.js';
-import { requireUser } from '../lib/http.js';
+import { HttpError, requireUser } from '../lib/http.js';
 import { env } from '../env.js';
 
 function urlFor(id: string): string {
@@ -23,6 +23,10 @@ export async function artifactRoutes(app: FastifyInstance): Promise<void> {
   app.post('/artifacts', async (req) => {
     const user = await requireUser(req);
     const input = publishArtifactSchema.parse(req.body);
+    // Schema counts UTF-16 code units; enforce the storage limit in bytes.
+    if (Buffer.byteLength(input.html, 'utf8') > 2_000_000) {
+      throw new HttpError(413, 'artifact html exceeds 2,000,000 bytes');
+    }
 
     const id = randomUUID();
     const storageKey = `${id}.html`;
@@ -49,13 +53,15 @@ export async function artifactRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get('/artifacts', async (req) => {
-    await requireUser(req);
-    // v0 shares artifacts instance-wide with unguessable links (ADR 11);
-    // per-user ACLs are a ROADMAP item.
+    const user = await requireUser(req);
+    // Listing is scoped to the caller. The unguessable URL still shares a
+    // specific artifact with anyone the owner sends it to (ADR 11), but the
+    // catalogue is not enumerable by every registered account.
     const rows = await sql<Array<ArtifactRow & { email: string }>>`
       SELECT a.*, u.email
       FROM artifacts a
       JOIN users u ON u.id = a.user_id
+      WHERE a.user_id = ${user.id}
       ORDER BY a.created_at DESC
       LIMIT 100
     `;

@@ -24,7 +24,9 @@ export async function buildApp(): Promise<FastifyInstance> {
   const app = Fastify({
     logger: { level: process.env.LOG_LEVEL ?? 'info' },
     trustProxy: true,
-    bodyLimit: 3 * 1024 * 1024,
+    // Must exceed the largest accepted payload (2,000,000-char artifact HTML,
+    // up to 4 bytes/char in UTF-8) plus JSON overhead.
+    bodyLimit: 10 * 1024 * 1024,
   });
 
   await app.register(cookie);

@@ -12,12 +12,12 @@
  * function.
  */
 import { Agent, fetch as undiciFetch, type Dispatcher, type RequestInit } from 'undici';
-import { BlockedUrlError, classifyIp, resolveAll } from './ssrf.js';
+import { BlockedUrlError, classifyIp, isInternalAddress, resolveAll } from './ssrf.js';
 
 export interface GuardOptions {
   /** Admin opt-in to RFC1918 / loopback / ULA destinations (ADR 9). */
   allowInternal: boolean;
-  /** Reject non-HTTPS URLs. Disabled only when allowInternal is on. */
+  /** Force HTTPS even for internal destinations. Default: false. */
   requireHttps?: boolean;
   timeoutMs?: number;
 }
@@ -39,10 +39,6 @@ export async function guardedFetch(
   if (url.protocol !== 'https:' && url.protocol !== 'http:') {
     throw new BlockedUrlError(`unsupported scheme ${url.protocol}`);
   }
-  const requireHttps = opts.requireHttps ?? !opts.allowInternal;
-  if (requireHttps && url.protocol !== 'https:') {
-    throw new BlockedUrlError('https required for external hosts');
-  }
   if (url.username || url.password) {
     throw new BlockedUrlError('credentials in URL are not allowed');
   }
@@ -62,6 +58,18 @@ export async function guardedFetch(
   for (const addr of addresses) {
     const reason = classifyIp(addr.address, opts.allowInternal);
     if (reason) throw new BlockedUrlError(reason);
+  }
+
+  // HTTPS is required for public destinations regardless of the internal
+  // opt-in. Plain http to an internal address is allowed only when the admin
+  // opted in — and only because every address above already passed the
+  // internal-allowed classification.
+  const isExternal = addresses.some((addr) => !isInternalAddress(addr.address));
+  if (opts.requireHttps === true || (isExternal && url.protocol !== 'https:')) {
+    throw new BlockedUrlError('https required for external hosts');
+  }
+  if (!opts.allowInternal && url.protocol !== 'https:') {
+    throw new BlockedUrlError('https required for external hosts');
   }
 
   const pinned = addresses[0]!;
@@ -85,19 +93,73 @@ export async function guardedFetch(
     },
   });
 
+  // Combine the caller's signal with our timeout without losing either: an
+  // explicit caller signal that never fires must not disable the timeout, and
+  // a caller abort must still cancel the request.
+  const timeoutSignal = AbortSignal.timeout(opts.timeoutMs ?? 15_000);
+  const signal = init.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
+
   try {
     const res = await undiciFetch(url, {
       ...init,
       redirect: 'manual',
       dispatcher: dispatcher as Dispatcher,
-      signal: init.signal ?? AbortSignal.timeout(opts.timeoutMs ?? 15_000),
+      signal,
       headers: { 'user-agent': USER_AGENT, ...(init.headers as Record<string, string> | undefined) },
     });
+    // Defer closing the dispatcher until the body has been consumed or
+    // cancelled, so closing the pool cannot abort a streaming response.
+    wrapBodyWithCleanup(res, () => void dispatcher.close().catch(() => {}));
     return res;
-  } finally {
-    // The Agent owns a connection pool; close it regardless of outcome.
+  } catch (err) {
     void dispatcher.close().catch(() => {});
+    throw err;
   }
+}
+
+/**
+ * Wrap a response body so `cleanup` (dispatcher close) runs exactly once,
+ * when the body finishes or is cancelled. Without this, closing the Agent
+ * immediately after headers arrive can abort the stream.
+ */
+function wrapBodyWithCleanup(res: Response, cleanup: () => void): void {
+  const body = res.body;
+  if (!body) {
+    cleanup();
+    return;
+  }
+  let done = false;
+  const run = (): void => {
+    if (!done) {
+      done = true;
+      cleanup();
+    }
+  };
+  const reader = body.getReader();
+  const wrapped = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done: finished, value } = await reader.read();
+        if (finished) {
+          controller.close();
+          run();
+        } else {
+          controller.enqueue(value);
+        }
+      } catch (err) {
+        controller.error(err);
+        run();
+      }
+    },
+    async cancel(reason) {
+      try {
+        await reader.cancel(reason);
+      } finally {
+        run();
+      }
+    },
+  });
+  Object.defineProperty(res, 'body', { value: wrapped, configurable: true });
 }
 
 /** True when a response is a redirect we refused to follow. */
