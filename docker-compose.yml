@@ -1,0 +1,98 @@
+# One command to run the whole slice: `docker compose up -d --build`
+#
+#   app            Fastify + built web app      :3000
+#   artifact-svc   artifacts on a separate origin :8081
+#   sandbox-runner owns the Docker socket, runs gVisor sandboxes :8090
+#   demo           scripted OpenAI-compatible provider + MCP server
+#   postgres       data
+#
+# Artifacts are shared between app and artifact-svc through a volume; the
+# app can write, the artifact service only reads.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: koine
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-koine_dev}
+      POSTGRES_DB: koine
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U koine -d koine']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    build:
+      context: .
+      dockerfile: apps/server/Dockerfile
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgres://koine:${POSTGRES_PASSWORD:-koine_dev}@postgres:5432/koine
+      KOINE_MASTER_KEY: ${KOINE_MASTER_KEY:?KOINE_MASTER_KEY is required - see .env.example}
+      APP_ORIGIN: ${APP_ORIGIN:-http://localhost:3000}
+      ARTIFACT_PUBLIC_BASE_URL: ${ARTIFACT_PUBLIC_BASE_URL:-http://localhost:8081}
+      ARTIFACT_DIR: /data/artifacts
+      SANDBOX_RUNNER_URL: http://sandbox-runner:8090
+      SANDBOX_RUNNER_TOKEN: ${SANDBOX_RUNNER_TOKEN:-dev-runner-token-change-me}
+      REGISTRATION_OPEN: ${REGISTRATION_OPEN:-true}
+      PROVIDER_BASE_URL: ${PROVIDER_BASE_URL:-}
+      PROVIDER_API_KEY: ${PROVIDER_API_KEY:-}
+      PROVIDER_MODEL: ${PROVIDER_MODEL:-}
+    ports:
+      - '3000:3000'
+    volumes:
+      - artifacts:/data/artifacts
+    depends_on:
+      postgres:
+        condition: service_healthy
+      sandbox-runner:
+        condition: service_started
+
+  artifact-svc:
+    build:
+      context: .
+      dockerfile: apps/artifact-svc/Dockerfile
+    environment:
+      PORT: '8081'
+      ARTIFACT_DIR: /data/artifacts
+    ports:
+      - '8081:8081'
+    volumes:
+      - artifacts:/data/artifacts:ro
+
+  sandbox-runner:
+    build:
+      context: .
+      dockerfile: apps/sandbox-runner/Dockerfile
+    environment:
+      PORT: '8090'
+      SANDBOX_RUNNER_TOKEN: ${SANDBOX_RUNNER_TOKEN:-dev-runner-token-change-me}
+      SANDBOX_RUNTIME: ${SANDBOX_RUNTIME:-runsc}
+      SANDBOX_IMAGE: koine-sandbox:latest
+    volumes:
+      # Required, and deliberately limited to this one service.
+      - /var/run/docker.sock:/var/run/docker.sock
+
+  demo:
+    build:
+      context: .
+      dockerfile: apps/demo/Dockerfile
+    environment:
+      PROVIDER_PORT: '4100'
+      MCP_PORT: '4200'
+      DEMO_MCP_TOKEN: ${DEMO_MCP_TOKEN:-demo-token}
+
+  # Build-only service: produces the image sandboxes run. Exits immediately.
+  sandbox-image:
+    build:
+      context: ./apps/sandbox-image
+    image: koine-sandbox:latest
+    command: ['true']
+    restart: 'no'
+
+volumes:
+  pgdata:
+  artifacts:
